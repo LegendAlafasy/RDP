@@ -5,12 +5,11 @@ on:
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 360  # GitHub max is 360 (6 hours)
+    timeout-minutes: 360
 
     steps:
       - name: Configure Core RDP Settings
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
                            -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
@@ -18,12 +17,10 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
                            -Name "SecurityLayer" -Value 0 -Force
 
-          # Remove and re-add firewall rule for RDP
           netsh advfirewall firewall delete rule name="RDP-Tailscale"
           netsh advfirewall firewall add rule name="RDP-Tailscale" `
             dir=in action=allow protocol=TCP localport=3389
 
-          # Restart Remote Desktop service
           Restart-Service -Name TermService -Force
 
       - name: Create RDP User with Secure Password
@@ -66,13 +63,11 @@ jobs:
 
       - name: Establish Tailscale Connection
         run: |
-          # Bring up Tailscale with auth key and unique hostname
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
             --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
             --hostname=gh-runner-$env:GITHUB_RUN_ID `
             --reset --unattended
 
-          # Wait for Tailscale to assign an IP
           $tsIP = $null
           $retries = 0
           while (-not $tsIP -and $retries -lt 10) {
@@ -88,22 +83,7 @@ jobs:
 
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
-      - name: Enable SMB File Sharing for High-Speed Transfers
-        run: |
-          # ⚠️ SMB1 is insecure — enable only if legacy support is needed
-          Enable-WindowsOptionalFeature -Online -FeatureName "SMB1Protocol" -NoRestart
-
-          # Create D: share (adjust path as needed)
-          New-SmbShare -Name "DShare" -Path "D:\" -ReadAccess "Everyone"
-
-          # Open firewall for SMB (port 445)
-          netsh advfirewall firewall add rule name="SMB-Tailscale" `
-            dir=in action=allow protocol=TCP localport=445
-
-          # Show share info
-          Get-SmbShare -Name "DShare"
-
-      - name: Install Compression Tool for Large Files
+      - name: Install Compression Tool (7-Zip)
         run: |
           choco install 7zip -y
 
@@ -118,21 +98,31 @@ jobs:
           }
           Write-Host "✅ TCP connectivity to port 3389 confirmed."
 
+      - name: Taildrop Instructions
+        run: |
+          Write-Host "`n=== FAST FILE TRANSFER WITH TAILDROP ==="
+          Write-Host "📥 Upload to runner: Send from your laptop using:"
+          Write-Host "  tailscale file cp bigfile.zip <runner-hostname>:/Users/RDP/Downloads"
+          Write-Host ""
+          Write-Host "📤 Download from runner: Send from runner to laptop:"
+          Write-Host "  tailscale file send D:\\path\\to\\file.zip <your-laptop-device-name>"
+          Write-Host ""
+          Write-Host "📂 Taildrop folder on runner: C:\\Users\\RDP\\Downloads"
+          Write-Host "🔐 Encrypted, P2P, no firewall or port issues"
+          Write-Host "=============================================`n"
+
       - name: Maintain Connection
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
-          Write-Host "Password: (check the 'Environment Variables' section)"
-          Write-Host "==================`n"
+          Write-Host "Password: (see 'Environment Variables')"
+          Write-Host "==================================`n"
 
-          Write-Host "`n=== HIGH-SPEED FILE TRANSFER OPTIONS ==="
-          Write-Host "SMB Share: \\$env:TAILSCALE_IP\DShare"
-          Write-Host "Compress large folders: 7z a archive.zip D:\Path\To\Folder"
-          Write-Host "Taildrop (alt):"
-          Write-Host "  On runner: tailscale file send D:\file.zip <your-laptop-node-name>"
-          Write-Host "  On laptop: File appears in Downloads folder."
-          Write-Host "=======================================`n"
+          Write-Host "`n=== FILE TRANSFER ==="
+          Write-Host "Use Taildrop (via Tailscale) for fastest transfers."
+          Write-Host "Compress large folders using 7-Zip before sending."
+          Write-Host "==================================`n"
 
           while ($true) {
               Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in GitHub Actions to terminate"
