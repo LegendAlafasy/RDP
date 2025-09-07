@@ -111,13 +111,21 @@ jobs:
           Write-Host "🔐 Encrypted, P2P, no firewall or port issues"
           Write-Host "=============================================`n"
 
+      - name: Show RDP Credentials in Log
+        run: |
+          Write-Host "`n=== ✅ RDP LOGIN DETAILS ==="
+          Write-Host "📡 Tailscale IP: $env:TAILSCALE_IP"
+          Write-Host "👤 Username: RDP"
+          Write-Host "🔑 Password: $env:RDP_CREDS"
+          Write-Host "==============================`n"
+
       - name: Maintain Connection
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: (see 'Environment Variables')"
-          Write-Host "==================================`n"
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in GitHub Actions to terminate"
+              Start-Sleep -Seconds 300
+          }
+
 
           Write-Host "`n=== FILE TRANSFER ==="
           Write-Host "Use Taildrop (via Tailscale) for fastest transfers."
