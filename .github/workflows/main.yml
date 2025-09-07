@@ -1,37 +1,40 @@
 name: RDP
 on:
   workflow_dispatch:
+
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 360  # Adjusted to GitHub's max (6 hours); original 3600 is capped anyway
+    timeout-minutes: 360  # GitHub max is 360 (6 hours)
+
     steps:
       - name: Configure Core RDP Settings
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
+          # Enable Remote Desktop and disable Network Level Authentication
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
+                           -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
+                           -Name "UserAuthentication" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
-          # Remove any existing rule with the same name to avoid duplication
+                           -Name "SecurityLayer" -Value 0 -Force
+
+          # Remove and re-add firewall rule for RDP
           netsh advfirewall firewall delete rule name="RDP-Tailscale"
-         
-          # For testing, allow any incoming connection on port 3389
           netsh advfirewall firewall add rule name="RDP-Tailscale" `
             dir=in action=allow protocol=TCP localport=3389
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+
+          # Restart Remote Desktop service
           Restart-Service -Name TermService -Force
+
       - name: Create RDP User with Secure Password
         run: |
           Add-Type -AssemblyName System.Security
           $charSet = @{
-              Upper = [char[]](65..90) # A-Z
-              Lower = [char[]](97..122) # a-z
-              Number = [char[]](48..57) # 0-9
+              Upper = [char[]](65..90)
+              Lower = [char[]](97..122)
+              Number = [char[]](48..57)
               Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
+                         [char[]](91..96) + [char[]](123..126))
           }
           $rawPassword = @()
           $rawPassword += $charSet.Upper | Get-Random -Count 4
@@ -40,29 +43,35 @@ jobs:
           $rawPassword += $charSet.Special | Get-Random -Count 4
           $password = -join ($rawPassword | Sort-Object { Get-Random })
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
           New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
           Add-LocalGroupMember -Group "Administrators" -Member "RDP"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-         
+
           echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-         
+
           if (-not (Get-LocalUser -Name "RDP")) {
               Write-Error "User creation failed"
               exit 1
           }
+
       - name: Install Tailscale
         run: |
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
           $installerPath = "$env:TEMP\tailscale.msi"
-         
+
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
           Remove-Item $installerPath -Force
+
       - name: Establish Tailscale Connection
         run: |
-          # Bring up Tailscale with the provided auth key, set a unique hostname, and optimize MTU for higher throughput
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID --mtu=9000
-         
+          # Bring up Tailscale with auth key and unique hostname
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
+            --hostname=gh-runner-$env:GITHUB_RUN_ID `
+            --reset --unattended
+
           # Wait for Tailscale to assign an IP
           $tsIP = $null
           $retries = 0
@@ -71,59 +80,61 @@ jobs:
               Start-Sleep -Seconds 5
               $retries++
           }
-         
+
           if (-not $tsIP) {
               Write-Error "Tailscale IP not assigned. Exiting."
               exit 1
           }
+
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-     
-      - name: Enable SMB File Sharing for High-Speed Transfers  # New step: Enables SMB for direct file access over Tailscale
+
+      - name: Enable SMB File Sharing for High-Speed Transfers
         run: |
-          # Ensure SMB feature is enabled (SMB2/3 by default for speed/security)
-          Enable-WindowsOptionalFeature -Online -FeatureName "SMB1Protocol" -NoRestart  # Optional for legacy, but enables if needed; SMB2/3 are default
-         
-          # Create a share for D: drive with read access (adjust path if needed for specific folders)
-          New-SmbShare -Name "DShare" -Path "D:\" -ReadAccess "Everyone"  # Grants read access; use -FullAccess for write if needed
-         
+          # ⚠️ SMB1 is insecure — enable only if legacy support is needed
+          Enable-WindowsOptionalFeature -Online -FeatureName "SMB1Protocol" -NoRestart
+
+          # Create D: share (adjust path as needed)
+          New-SmbShare -Name "DShare" -Path "D:\" -ReadAccess "Everyone"
+
           # Open firewall for SMB (port 445)
-          netsh advfirewall firewall add rule name="SMB-Tailscale" dir=in action=allow protocol=TCP localport=445
-         
-          # Verify share
+          netsh advfirewall firewall add rule name="SMB-Tailscale" `
+            dir=in action=allow protocol=TCP localport=445
+
+          # Show share info
           Get-SmbShare -Name "DShare"
-      - name: Install Compression Tool for Large Files  # New step: Install 7-Zip to compress files before transfer
+
+      - name: Install Compression Tool for Large Files
         run: |
-          choco install 7zip -y  # Chocolatey is pre-installed on Windows runners
+          choco install 7zip -y
+
       - name: Verify RDP Accessibility
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-         
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
+
           $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
           if (-not $testResult.TcpTestSucceeded) {
               Write-Error "TCP connection to RDP port 3389 failed"
               exit 1
           }
-          Write-Host "TCP connectivity successful!"
+          Write-Host "✅ TCP connectivity to port 3389 confirmed."
+
       - name: Maintain Connection
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
+          Write-Host "Password: (check the 'Environment Variables' section)"
           Write-Host "==================`n"
-          
+
           Write-Host "`n=== HIGH-SPEED FILE TRANSFER OPTIONS ==="
-          Write-Host "SMB Share: Access via \\$env:TAILSCALE_IP\DShare from your laptop (for large files like 31 GB)."
-          Write-Host "Compress Files: Use 7-Zip (installed) to zip folders: 7z a archive.zip D:\Path\To\Folder"
-          Write-Host "Taildrop (Alternative): Send files directly via Tailscale CLI:"
-          Write-Host "  On server: tailscale file send D:\Path\To\File.zip <your-laptop-node-name>"
-          Write-Host "  On laptop: Files arrive in Downloads folder (enable 'Send Files' in Tailscale admin console first)."
-          Write-Host "  For multiple/large files: Zip first, supports resume on interrupt."
+          Write-Host "SMB Share: \\$env:TAILSCALE_IP\DShare"
+          Write-Host "Compress large folders: 7z a archive.zip D:\Path\To\Folder"
+          Write-Host "Taildrop (alt):"
+          Write-Host "  On runner: tailscale file send D:\file.zip <your-laptop-node-name>"
+          Write-Host "  On laptop: File appears in Downloads folder."
           Write-Host "=======================================`n"
-         
-          # Keep runner active indefinitely (or until manually cancelled)
+
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in GitHub Actions to terminate"
               Start-Sleep -Seconds 300
           }
